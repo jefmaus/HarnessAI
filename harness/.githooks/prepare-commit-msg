@@ -1,0 +1,30 @@
+#!/bin/sh
+# HarnessAI · prepare-commit-msg
+# Delegador delgado: la lógica vive en harness/scripts/commit-guard.py.
+# Usa /bin/sh y no "env bash" (ver pre-commit): conserva el vínculo con el proceso padre.
+# Exige la confirmación del pre-commit (lo que bloquea --no-verify) y agrega los trailers.
+
+PY_BIN=""
+PY_ARGS=""
+if [ -n "${VIRTUAL_ENV:-}" ]; then
+    if [ -x "${VIRTUAL_ENV}/bin/python" ]; then
+        PY_BIN="${VIRTUAL_ENV}/bin/python"
+    elif [ -x "${VIRTUAL_ENV}/Scripts/python.exe" ]; then
+        PY_BIN="${VIRTUAL_ENV}/Scripts/python.exe"
+    fi
+fi
+if [ -z "$PY_BIN" ] && command -v py >/dev/null 2>&1; then
+    PY_BIN="py"; PY_ARGS="-3"
+fi
+if [ -z "$PY_BIN" ] && command -v python3 >/dev/null 2>&1; then
+    PY_BIN="python3"
+fi
+if [ -z "$PY_BIN" ] && command -v python >/dev/null 2>&1; then
+    PY_BIN="python"
+fi
+if [ -z "$PY_BIN" ]; then
+    echo "❌ [prepare-commit-msg] No hay un intérprete de Python disponible (VIRTUAL_ENV, py -3, python3 o python)."
+    exit 1
+fi
+
+exec "$PY_BIN" $PY_ARGS harness/scripts/commit-guard.py prepare-commit-msg "$@"

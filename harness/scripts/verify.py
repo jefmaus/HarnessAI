@@ -1,257 +1,271 @@
 #!/usr/bin/env python3
 """
-Runner determinista universal de verificacion (Windows / Linux / macOS).
-Ejecuta linter, compilacion/tipado y pruebas unitarias segun harness/config.json.
-Soporta ejecucion global o enfocada en un modulo/microservicio especifico.
+Verificación determinista de los módulos de harness/config.json: lint, build y tests.
 
-Reglas de integridad de configuracion (v1.1):
-- config.json se lee con utf-8-sig (tolera BOM de editores Windows).
-- 'path' de cada modulo debe ser relativa y resolverse DENTRO de la raiz del repo.
-- 'test_strategy' acepta el vocabulario canonico en ingles (none|dedicated|co-located)
-  y alias en espanol (ninguna|dedicada|colocalizada); valor desconocido es error.
-- Si la estrategia ejecuta pruebas (dedicated|co-located), 'commands.test' es OBLIGATORIO.
-- Cada comando tiene un timeout para que el hook pre-commit no pueda colgarse.
+Uso:
+    python harness/scripts/verify.py                  # todos los módulos
+    python harness/scripts/verify.py backend          # un módulo
+    python harness/scripts/verify.py --changed        # solo los módulos con cambios
+    python harness/scripts/verify.py --staged         # solo los módulos con cambios en staging (hook)
+    python harness/scripts/verify.py --file RUTA      # un solo archivo de test (ciclo TDD)
+
+Opciones:
+    --lineas N     líneas que se muestran cuando un paso falla (por defecto 30)
+    --detalle      muestra la salida completa de cada comando
+    --timeout S    segundos máximos por comando (por defecto 900)
+
+La salida es resumida para no llenar el contexto del agente: una línea por módulo
+si todo pasa y, si algo falla, solo las últimas líneas del paso que falló.
+Códigos de salida: 0 todo pasa, 1 algo falló, 2 error de uso o de configuración.
 """
+from __future__ import annotations
+
 import argparse
-import json
+import os
+import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-# Asegurar compatibilidad UTF-8 en consolas Windows (cp1252 / cp850)
-if hasattr(sys.stdout, "reconfigure"):
+sys.dont_write_bytecode = True  # no crear __pycache__ dentro de harness/scripts
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _comun as c  # noqa: E402
+
+ETIQUETA = "VERIFY"
+PASOS = (("lint", "lint"), ("build", "build"), ("test", "tests"))
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+# ---------------------------------------------------------------------------
+# Ejecución de comandos
+# ---------------------------------------------------------------------------
+
+def _matar(proceso: subprocess.Popen) -> None:
+    """Termina el comando y los procesos que haya lanzado (el shell no basta)."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
-HARNESS_DIR = Path(__file__).resolve().parent.parent
-ROOT_DIR = HARNESS_DIR.parent
-CONFIG_FILE = HARNESS_DIR / "config.json"
-DEFAULT_TIMEOUT = 900
-
-STRATEGY_ALIASES = {
-    "none": "none",
-    "ninguna": "none",
-    "omitida": "none",
-    "dedicated": "dedicated",
-    "dedicada": "dedicated",
-    "co-located": "co-located",
-    "colocated": "co-located",
-    "colocalizada": "co-located",
-}
-
-TESTING_STRATEGIES = ("dedicated", "co-located")
-
-
-def die(msg, code=1):
-    print(msg)
-    sys.exit(code)
-
-
-def within_root(candidate, root):
-    try:
-        Path(candidate).relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
-def load_config():
-    if not CONFIG_FILE.exists():
-        die("❌ Error critico: 'harness/config.json' no existe.")
-    try:
-        raw = CONFIG_FILE.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError as e:
-        die(f"❌ Error critico: 'harness/config.json' no esta codificado en UTF-8: {e}")
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as e:
-        die(f"❌ Error al leer 'harness/config.json': {e}")
-
-
-def resolve_module_dir(mod_name, rel_path):
-    """Valida que la ruta del modulo sea relativa, exista y este dentro de la raiz."""
-    if rel_path is None or str(rel_path).strip() == "":
-        rel_path = "."
-    rel_path = str(rel_path)
-    p = Path(rel_path)
-    if p.is_absolute():
-        die(
-            f"❌ [CONFIG ERROR] El modulo '{mod_name}' tiene 'path' absoluta ({rel_path}).\n"
-            "   Debe ser relativa a la raiz del repositorio (ej. 'services/auth' o '.')."
-        )
-    root = ROOT_DIR.resolve()
-    working_dir = (root / p).resolve()
-    if working_dir != root and not within_root(working_dir, root):
-        die(
-            f"❌ [CONFIG ERROR] El modulo '{mod_name}' apunta fuera del repositorio: {working_dir}\n"
-            "   Se prohiben rutas con '..' que escapen de la raiz."
-        )
-    if not working_dir.is_dir():
-        die(f"❌ [CONFIG ERROR] La ruta del modulo '{mod_name}' no existe: {working_dir}")
-    return working_dir
-
-
-def normalize_strategy(mod_name, raw_strategy):
-    strategy_raw = str(raw_strategy or "dedicated").strip().lower()
-    strategy = STRATEGY_ALIASES.get(strategy_raw)
-    if strategy is None:
-        die(
-            f"❌ [CONFIG ERROR] Estrategia de tests desconocida en modulo '{mod_name}': '{raw_strategy}'.\n"
-            "   Valores validos: none|ninguna | dedicated|dedicada | co-located|colocalizada."
-        )
-    return strategy
-
-
-def validate_commands(mod_name, commands, strategy):
-    if not isinstance(commands, dict):
-        die(f"❌ [CONFIG ERROR] El campo 'commands' del modulo '{mod_name}' debe ser un objeto.")
-    lint = commands.get("lint")
-    build = commands.get("build")
-    test = commands.get("test")
-    for label, value in (("lint", lint), ("build", build), ("test", test)):
-        if value is not None and not isinstance(value, str):
-            die(f"❌ [CONFIG ERROR] 'commands.{label}' del modulo '{mod_name}' debe ser string o null.")
-    if strategy in TESTING_STRATEGIES and not (test and test.strip()):
-        die(
-            f"❌ [CONFIG ERROR] El modulo '{mod_name}' declara estrategia '{strategy}' (ejecuta pruebas)\n"
-            "   pero 'commands.test' esta vacio. Registra el comando real de pruebas o\n"
-            "   cambia la estrategia a 'none' solo si el modulo no tiene logica ejecutable."
-        )
-    return lint, build, test
-
-
-def run_step(name, command, working_dir, timeout):
-    """Ejecuta un comando en un subproceso y valida su codigo de salida."""
-    print(f"  -> [{name}] Ejecutando: {command}")
-    try:
-        res = subprocess.run(command, shell=True, cwd=str(working_dir), timeout=timeout)
-    except subprocess.TimeoutExpired:
-        print(f"\n❌ [VERIFY ERROR] El paso '{name}' supero el timeout de {timeout}s. Revisa suites en modo watch.")
-        return False
-    except OSError as e:
-        print(f"\n❌ [VERIFY ERROR] No se pudo ejecutar el paso '{name}': {e}")
-        return False
-    if res.returncode != 0:
-        print(f"\n❌ [VERIFY ERROR] Fallo el paso '{name}' con codigo {res.returncode}.")
-        return False
-    return True
-
-
-def verify_module(mod, timeout):
-    """Ejecuta los pasos de verificacion de un modulo ya validado."""
-    mod_name = mod["name"]
-    working_dir = mod["working_dir"]
-    lint_cmd, build_cmd, test_cmd = mod["lint"], mod["build"], mod["test"]
-    strategy = mod["strategy"]
-
-    print(f"\n🔍 === [VERIFY MODULO: {mod_name}] ({working_dir}) ===")
-
-    if lint_cmd:
-        if not run_step("Linter / Formato", lint_cmd, working_dir, timeout):
-            return False
-
-    if build_cmd:
-        if not run_step("Compilacion / Tipado", build_cmd, working_dir, timeout):
-            return False
-
-    if strategy == "none":
-        print("  ℹ️ [Tests] Estrategia declarada como 'none'. Se omiten pruebas automaticas para este modulo.")
-    elif test_cmd:
-        if not run_step("Pruebas Unitarias", test_cmd, working_dir, timeout):
-            return False
-
-    if not any((lint_cmd, build_cmd, test_cmd)):
-        print(f"  ⚠️ [Alerta] El modulo '{mod_name}' no tiene ningun comando de verificacion configurado.")
-
-    return True
-
-
-def prepare_modules(config, target_name):
-    modules = config.get("modules", [])
-    if not isinstance(modules, list) or not modules:
-        die("⚠️ No hay modulos registrados en 'harness/config.json'.")
-
-    prepared = []
-    for i, mod in enumerate(modules):
-        if not isinstance(mod, dict):
-            die(f"❌ [CONFIG ERROR] El modulo #{i + 1} en config.json no es un objeto valido.")
-        mod_name = mod.get("name")
-        if not isinstance(mod_name, str) or not mod_name.strip():
-            die(f"❌ [CONFIG ERROR] El modulo #{i + 1} carece de un 'name' no vacio.")
-        mod_name = mod_name.strip()
-        strategy = normalize_strategy(mod_name, mod.get("test_strategy"))
-        working_dir = resolve_module_dir(mod_name, mod.get("path"))
-        lint, build, test = validate_commands(mod_name, mod.get("commands", {}), strategy)
-        prepared.append({
-            "name": mod_name,
-            "strategy": strategy,
-            "working_dir": working_dir,
-            "lint": lint,
-            "build": build,
-            "test": test,
-        })
-
-    if target_name:
-        filtered = [m for m in prepared if m["name"].lower() == target_name.lower()]
-        if not filtered:
-            valid_names = ", ".join(m["name"] for m in prepared)
-            print(f"❌ Error: Modulo '{target_name}' no encontrado.")
-            print(f"Modulos validos: {valid_names}")
-            sys.exit(1)
-        return filtered
-    return prepared
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Runner de Calidad y Verificacion del Arnes.")
-    parser.add_argument("module", nargs="?", help="Nombre del modulo especifico a verificar (opcional)")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
-                        help=f"Segundos maximos por comando (por defecto {DEFAULT_TIMEOUT})")
-    args = parser.parse_args()
-
-    config = load_config()
-
-    if not config.get("configured", False):
-        # Si el arnés no está configurado, permitir commits si SOLO se modifican archivos del propio arnés/docs
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proceso.pid)], capture_output=True)
+        else:
+            os.killpg(proceso.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
         try:
-            diff_res = subprocess.run(["git", "diff", "--cached", "--name-only"], capture_output=True, text=True, cwd=str(ROOT_DIR))
-            staged_files = [f.strip() for f in diff_res.stdout.splitlines() if f.strip()]
-            harness_files = all(
-                f.startswith("harness/") or f in ("AGENTS.md", "README.md", ".gitignore", ".gitattributes")
-                for f in staged_files
-            )
-            if staged_files and harness_files:
-                print("ℹ️  [VERIFY] Arnés no configurado, pero solo se detectaron cambios en archivos del arnés/docs.")
-                print("    Permitiendo commit de infraestructura del arnés.")
-                sys.exit(0)
-        except Exception:
+            proceso.kill()
+        except OSError:
             pass
 
-        print("=" * 65)
-        print("⚠️  [VERIFY] EL ARNES AUN NO HA SIDO CONFIGURADO")
-        print("=" * 65)
-        print("Para configurar el stack tecnologico y los comandos de verificacion,")
-        print("pidele al agente:")
-        print("👉 'Configura el arnes siguiendo harness/SETUP_HARNESS.md'")
-        print("=" * 65)
-        sys.exit(1)
 
-    modules_to_verify = prepare_modules(config, args.module)
+def correr(comando: str, cwd: Path, timeout: int, capturar: bool):
+    """Devuelve (código o None, salida, segundos, problema o None)."""
+    entorno = dict(os.environ)
+    entorno.setdefault("NO_COLOR", "1")
+    opciones = {"shell": True, "cwd": str(cwd), "env": entorno}
+    if capturar:
+        opciones.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if os.name == "nt":
+        opciones["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        opciones["start_new_session"] = True
+    inicio = time.monotonic()
+    try:
+        proceso = subprocess.Popen(comando, **opciones)
+    except OSError as e:
+        return None, str(e), 0.0, "no se pudo ejecutar"
+    try:
+        datos, _ = proceso.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _matar(proceso)
+        datos, _ = proceso.communicate()
+        return None, _texto(datos), time.monotonic() - inicio, f"superó el límite de {timeout} s"
+    except KeyboardInterrupt:
+        _matar(proceso)
+        raise
+    return proceso.returncode, _texto(datos), time.monotonic() - inicio, None
 
-    for mod in modules_to_verify:
-        success = verify_module(mod, args.timeout)
-        if not success:
-            print(f"\n🚫 Pipeline interrumpido. Corrige los errores en '{mod['name']}' antes de continuar.")
-            sys.exit(1)
 
-    print("\n" + "=" * 65)
-    print("✅ === [VERIFY] Todos los chequeos pasaron exitosamente. Pipeline en VERDE. ===")
-    print("=" * 65)
-    sys.exit(0)
+def _texto(datos) -> str:
+    if not datos:
+        return ""
+    return datos.decode("utf-8", errors="replace") if isinstance(datos, bytes) else str(datos)
+
+
+def cola(salida: str, cantidad: int):
+    """Últimas líneas útiles de la salida, sin colores ANSI ni barras de progreso."""
+    lineas = []
+    for linea in salida.replace("\r\n", "\n").split("\n"):
+        lineas.append(_ANSI.sub("", linea.split("\r")[-1]).rstrip())
+    while lineas and not lineas[-1].strip():
+        lineas.pop()
+    return lineas[-cantidad:], len(lineas) > cantidad
+
+
+def _lista(partes: list) -> str:
+    if len(partes) <= 1:
+        return "".join(partes)
+    return ", ".join(partes[:-1]) + " y " + partes[-1]
+
+
+def _reportar_fallo(nombre: str, que: str, motivo: str, segundos: float, comando: str, salida: str, args) -> None:
+    print(f"❌ {nombre}: falló {que} ({motivo}, {segundos:.1f} s)")
+    print(f"   Comando: {comando}")
+    if args.detalle:
+        return
+    lineas, cortado = cola(salida, args.lineas)
+    if not lineas:
+        print("   (el comando no imprimió nada)")
+        return
+    print(f"   Últimas {len(lineas)} líneas:" if cortado else "   Salida:")
+    for linea in lineas:
+        print(linea)
+
+
+# ---------------------------------------------------------------------------
+# Verificación
+# ---------------------------------------------------------------------------
+
+def verificar_modulo(modulo: dict, args):
+    """Corre lint, build y tests de un módulo. Devuelve (ok, descripción del fallo o None)."""
+    hechos, total = [], 0.0
+    omite_tests = modulo["strategy"] == "none"
+    for clave, nombre_paso in PASOS:
+        comando = modulo["commands"][clave]
+        if clave == "test" and omite_tests:
+            continue
+        if not comando:
+            continue
+        if args.detalle:
+            print(f"── {modulo['name']} · {nombre_paso}: {comando}", flush=True)
+        codigo, salida, segundos, problema = correr(comando, modulo["dir"], args.timeout, capturar=not args.detalle)
+        total += segundos
+        if problema or codigo != 0:
+            _reportar_fallo(modulo["name"], nombre_paso, problema or f"código {codigo}", segundos, comando, salida, args)
+            return False, f"{modulo['name']}: {nombre_paso}"
+        hechos.append(nombre_paso)
+    nota_tests = "; tests omitidos (estrategia none)" if omite_tests else ""
+    if not hechos:
+        print(f"⚠️ {modulo['name']}: sin comandos de verificación en config.json{nota_tests}")
+        return True, None
+    print(f"✅ {modulo['name']}: {_lista(hechos)} OK{nota_tests} ({total:.1f} s)")
+    return True, None
+
+
+def verificar_archivo(ruta_arg: str, lista: list, args):
+    """Corre commands.test_file de un módulo para un solo archivo de test."""
+    candidata = Path(ruta_arg)
+    if not candidata.is_absolute():
+        candidata = Path.cwd() / candidata
+        if not candidata.exists():
+            candidata = c.ROOT_DIR / ruta_arg
+    candidata = candidata.resolve()
+    if not candidata.is_file():
+        c.fallar(ETIQUETA, f"no existe el archivo '{ruta_arg}'.", 2)
+    try:
+        relativa = candidata.relative_to(c.ROOT_DIR.resolve()).as_posix()
+    except ValueError:
+        c.fallar(ETIQUETA, f"'{ruta_arg}' está fuera del repositorio.", 2)
+    modulo = c.modulo_de(relativa, lista)
+    if modulo is None:
+        c.fallar(ETIQUETA, f"'{relativa}' no pertenece a ningún módulo de config.json.", 2)
+    if modulo["strategy"] == "none":
+        c.fallar(ETIQUETA, f"el módulo '{modulo['name']}' no tiene tests (estrategia none).", 2)
+    plantilla = modulo["commands"]["test_file"]
+    if not plantilla:
+        c.fallar(
+            ETIQUETA,
+            f"el módulo '{modulo['name']}' no define commands.test_file en config.json.\n"
+            f"   Para correr todos sus tests: python harness/scripts/verify.py {modulo['name']}",
+            2,
+        )
+    interna = relativa[len(modulo["path"]) + 1:] if modulo["path"] else relativa
+    argumento = f'"{interna}"' if " " in interna else interna
+    comando = plantilla.replace("{file}", argumento)
+    codigo, salida, segundos, problema = correr(comando, modulo["dir"], args.timeout, capturar=not args.detalle)
+    if problema or codigo != 0:
+        _reportar_fallo(modulo["name"], interna, problema or f"código {codigo}", segundos, comando, salida, args)
+        return modulo, False, f"{modulo['name']}: {interna}"
+    print(f"✅ {modulo['name']}: {interna} OK ({segundos:.1f} s)")
+    return modulo, True, None
+
+
+def _parsear(argv):
+    parser = argparse.ArgumentParser(
+        prog="verify.py", description="Lint, build y tests de los módulos de harness/config.json, con salida resumida."
+    )
+    parser.add_argument("modulo", nargs="?", help="nombre de un módulo (opcional)")
+    parser.add_argument("--changed", action="store_true", help="solo los módulos con archivos cambiados")
+    parser.add_argument("--staged", action="store_true", help="solo los módulos con archivos en staging")
+    parser.add_argument("--file", metavar="RUTA", help="corre un solo archivo de test con commands.test_file")
+    parser.add_argument("--lineas", type=int, default=30, help="líneas a mostrar cuando algo falla (30)")
+    parser.add_argument("--detalle", action="store_true", help="muestra la salida completa de cada comando")
+    parser.add_argument("--timeout", type=int, default=900, help="segundos máximos por comando (900)")
+    args = parser.parse_args(argv)
+    if sum(bool(x) for x in (args.modulo, args.changed, args.staged, args.file)) > 1:
+        c.fallar(ETIQUETA, "usa solo una opción a la vez: un módulo, --changed, --staged o --file.", 2)
+    if args.lineas < 1 or args.timeout < 1:
+        c.fallar(ETIQUETA, "--lineas y --timeout deben ser mayores que cero.", 2)
+    return args
+
+
+def main(argv=None) -> int:
+    c.configurar_consola()
+    args = _parsear(argv)
+    try:
+        config = c.cargar_config()
+        if not c.esta_configurado(config):
+            en_staging = c.archivos_en_staging()
+            if en_staging and all(c.es_archivo_del_arnes(r) for r in en_staging):
+                print("ℹ️ [VERIFY] Arnés sin configurar: el commit solo toca archivos del arnés, se permite.")
+                return 0
+            print("⚠️ [VERIFY] El arnés no está configurado. Configúralo con el agente siguiendo harness/flujos/setup.md.")
+            return 1
+        lista = c.modulos(config)
+    except c.ErrorConfig as e:
+        c.fallar(ETIQUETA, f"config.json: {e}", 2)
+    if not lista:
+        c.fallar(ETIQUETA, "config.json no tiene módulos registrados.", 2)
+
+    if args.file:
+        modulo, ok, fallo = verificar_archivo(args.file, lista, args)
+        c.guardar_estado("ultimo-check.json", {
+            "fecha": c.ahora().isoformat(), "ok": ok, "alcance": "archivo",
+            "modulos": [modulo["name"]], "archivo": args.file, "fallo": fallo,
+        })
+        return 0 if ok else 1
+
+    if args.modulo:
+        objetivo = [m for m in lista if m["name"].lower() == args.modulo.lower()]
+        if not objetivo:
+            nombres = ", ".join(m["name"] for m in lista)
+            c.fallar(ETIQUETA, f"no existe el módulo '{args.modulo}'. Módulos: {nombres}", 2)
+        alcance = "modulo"
+    elif args.changed or args.staged:
+        rutas = c.archivos_en_staging() if args.staged else c.archivos_cambiados()
+        objetivo = []
+        for ruta in rutas:
+            modulo = c.modulo_de(ruta, lista)
+            if modulo is not None and modulo not in objetivo:
+                objetivo.append(modulo)
+        if not objetivo:
+            print("✅ verify: no hay cambios en los módulos configurados.")
+            return 0
+        alcance = "staging" if args.staged else "cambios"
+    else:
+        objetivo, alcance = lista, "todos"
+
+    ok, fallo = True, None
+    for modulo in objetivo:
+        ok, fallo = verificar_modulo(modulo, args)
+        if not ok:
+            break
+    c.guardar_estado("ultimo-check.json", {
+        "fecha": c.ahora().isoformat(), "ok": ok, "alcance": alcance,
+        "modulos": [m["name"] for m in objetivo], "fallo": fallo,
+    })
+    if not ok:
+        print("🚫 Verificación detenida: corrige ese paso antes de continuar.")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

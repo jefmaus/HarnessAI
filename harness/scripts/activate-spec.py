@@ -1,98 +1,101 @@
 #!/usr/bin/env python3
 """
-Activador determinista de specs (barrera anti-alucinacion de la maquina de estados).
+Activa una spec: la mueve de backlog/ a active/ después de que el usuario aprueba
+sus tareas en la terminal.
 
-Traslada 'harness/specs/backlog/<NNN-slug>/' a 'harness/specs/active/<NNN-slug>/'
-garantizando fisicamente la regla 'Single-Task Focus' (exactamente una feature activa)
-y escribiendo la cabecera de vinculo '> Feature:' en 'harness/specs/tasks.md'.
+La aprobación se lee directamente de la terminal, no de la entrada estándar: un agente
+que ejecuta el script sin una terminal interactiva no puede aprobar por el usuario.
+Al aprobar, el script escribe 'Tareas aprobadas: <fecha>' en la spec.
 
-USO:
-    python harness/scripts/activate-spec.py <NNN-slug>
+Uso:
+    python harness/scripts/activate-spec.py <nombre>     (ej. 2026-10-23-registro)
+    python harness/scripts/activate-spec.py              (lista las specs del backlog)
 """
-import re
+from __future__ import annotations
+
 import shutil
 import sys
 from pathlib import Path
 
-if hasattr(sys.stdout, "reconfigure"):
+sys.dont_write_bytecode = True  # no crear __pycache__ dentro de harness/scripts
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _comun as c  # noqa: E402
+
+ETIQUETA = "ACTIVATE-SPEC"
+
+
+def _cambios_sin_commit(ruta: Path):
+    """True si la spec no está commiteada tal como está ahora; None fuera de un repo git."""
+    if not c.es_repo_git():
+        return None
+    relativa = c.rel(ruta)
+    if c.git("ls-files", "--error-unmatch", "--", relativa).returncode != 0:
+        return True
+    if not c.tiene_head():
+        return True
+    return c.git("diff", "--quiet", "HEAD", "--", relativa).returncode != 0
+
+
+def main(argv=None) -> int:
+    c.configurar_consola()
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        disponibles = [p.stem for p in c.specs_en(c.BACKLOG_DIR)]
+        print("Uso: python harness/scripts/activate-spec.py <nombre>")
+        print("Specs en backlog: " + (", ".join(disponibles) if disponibles else "(ninguna)"))
+        return 1
+
+    nombre = c.nombre_limpio(argv[0])
+    if not c.NOMBRE_SPEC.match(nombre):
+        c.fallar(ETIQUETA, f"'{argv[0]}' no tiene el formato AAAA-MM-DD-slug.")
+    origen = c.BACKLOG_DIR / f"{nombre}.md"
+    if (c.DONE_DIR / f"{nombre}.md").exists():
+        c.fallar(ETIQUETA, f"'{nombre}' ya está cerrada en done/. Lo que falte va en una spec nueva con 'Relacionada:'.")
+    if (c.ACTIVE_DIR / f"{nombre}.md").exists():
+        c.fallar(ETIQUETA, f"'{nombre}' ya está activa.")
+    if not origen.is_file():
+        c.fallar(ETIQUETA, f"no existe {c.rel(origen)}.")
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
-HARNESS_DIR = Path(__file__).resolve().parent.parent
-SPECS_DIR = HARNESS_DIR / "specs"
-BACKLOG_DIR = SPECS_DIR / "backlog"
-ACTIVE_DIR = SPECS_DIR / "active"
-TASKS_FILE = SPECS_DIR / "tasks.md"
-
-NAME_RE = re.compile(r"^\d{3}-[a-z0-9]+(?:-[a-z0-9]+)*$")
-FEATURE_HEADER_RE = re.compile(r"^>\s*Feature:\s*(.+?)\s*$", re.MULTILINE)
-
-
-def fail(msg):
-    print(f"❌ [ACTIVATE-SPEC] {msg}")
-    sys.exit(1)
-
-
-def main():
-    if len(sys.argv) != 2:
-        available = []
-        if BACKLOG_DIR.is_dir():
-            available = [d.name for d in BACKLOG_DIR.iterdir() if d.is_dir() and not d.name.startswith(".")]
-        print("Uso: python harness/scripts/activate-spec.py <NNN-slug>")
-        print("Specs disponibles en backlog: " + (", ".join(available) if available else "(ninguna)"))
-        sys.exit(1)
-
-    name = sys.argv[1].strip()
-    if not NAME_RE.match(name):
-        fail(f"'{name}' no cumple el patron <NNN-slug> (ej. '001-login-jwt').")
-
-    source = BACKLOG_DIR / name
-    if not source.is_dir():
-        fail(f"No existe 'harness/specs/backlog/{name}/'. Activa solo specs que esten en el backlog.")
-    if not (source / "spec.md").is_file():
-        fail(f"'{name}' no contiene 'spec.md'. Completa la spec antes de activarla.")
-
-    if not ACTIVE_DIR.is_dir():
-        ACTIVE_DIR.mkdir(parents=True)
-    current = [d for d in ACTIVE_DIR.iterdir() if d.is_dir() and not d.name.startswith(".")]
-    if current:
-        fail(
-            f"Ya existe una feature activa: '{current[0].name}'.\n"
-            "   La regla 'Single-Task Focus' exige cerrarla primero con:\n"
-            "   python harness/scripts/finish-feature.py\n"
-            "   (o devolverla a backlog manualmente si fue un error)."
+        activa = c.spec_activa()
+    except c.ErrorIntegridad as e:
+        c.fallar(ETIQUETA, str(e))
+    if activa is not None:
+        c.fallar(
+            ETIQUETA,
+            f"ya hay una spec activa: {activa.stem}.\n"
+            "   Ciérrala con finish-feature.py o páusala con deactivate-spec.py antes de activar otra.",
         )
-    if (SPECS_DIR / "done" / name).exists():
-        fail(f"'{name}' ya fue archivada en done/. No se reactiva historico inmutable; crea una spec nueva.")
 
-    if TASKS_FILE.exists():
-        content = TASKS_FILE.read_text(encoding="utf-8-sig")
-        match = FEATURE_HEADER_RE.search(content)
-        if match and match.group(1).strip() != name:
-            fail(
-                f"'tasks.md' tiene tareas de otra feature ({match.group(1).strip()}).\n"
-                "   Cierra esa feature con finish-feature.py o restaura tasks.md a reposo primero."
-            )
+    texto, salto = c.leer_texto(origen)
+    lista = c.tareas(texto)
+    if not lista:
+        c.fallar(ETIQUETA, "la spec no tiene tareas en '## Tareas'. Desglósalas con el agente antes de activarla.")
+    if any(c.es_tarea_ejemplo(t["texto"]) for t in lista):
+        c.fallar(ETIQUETA, "la spec todavía tiene la tarea de ejemplo de la plantilla ('<tarea>'). Reemplázala por las tareas reales.")
 
-    shutil.move(str(source), str(ACTIVE_DIR / name))
-    TASKS_FILE.write_text(
-        "# Tareas Activas\n\n"
-        f"> Feature: {name}\n\n"
-        "> Desglosa aqui las micro-tareas atomicas de la spec\n"
-        "> (usa '- [ ]' o '1. [ ]'; marca '[-]' en progreso y '[x]' al completar).\n",
-        encoding="utf-8",
-    )
+    c.exigir_terminal(ETIQUETA, f"python harness/scripts/activate-spec.py {nombre}")
 
-    print(f"✅ [ACTIVATE-SPEC] Feature '{name}' activada: harness/specs/active/{name}/")
-    print("   'tasks.md' vinculado a la feature. Siguiente paso (TDD):")
-    print("   1. Desglosa micro-tareas en harness/specs/tasks.md")
-    print("   2. Toma la primera y marcala [-]")
-    print("   3. python harness/scripts/verify.py <modulo>  (Fase Roja)")
-    sys.exit(0)
+    print(f"📋 Spec: {c.titulo_spec(texto) or nombre} ({nombre})")
+    print(f"   Tareas ({len(lista)}):")
+    for tarea in lista:
+        print(f"     [{tarea['estado']}] {tarea['texto']}")
+    if _cambios_sin_commit(origen):
+        print("⚠️ La spec tiene cambios sin commitear. Lo recomendado es commitearla antes de activarla:")
+        print("   así queda la evidencia de que los criterios existían antes del código.")
+
+    if not c.confirmar(f"¿Apruebas estas {len(lista)} tareas y activas la spec?"):
+        print(f"Cancelado: la spec sigue en {c.rel(origen)}.")
+        return 1
+
+    fecha = c.hoy()
+    c.escribir_texto(origen, c.marcar_tareas_aprobadas(texto, fecha), salto)
+    c.ACTIVE_DIR.mkdir(parents=True, exist_ok=True)
+    destino = c.ACTIVE_DIR / f"{nombre}.md"
+    shutil.move(str(origen), str(destino))
+    print(f"✅ [{ETIQUETA}] Spec activa: {c.rel(destino)} · {len(lista)} tareas aprobadas el {fecha}.")
+    print("   El agente trabaja una tarea a la vez y espera tu revisión después de cada una.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

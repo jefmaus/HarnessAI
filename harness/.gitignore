@@ -1,0 +1,3 @@
+# Caché de Python de los scripts del arnés
+__pycache__/
+*.py[cod]

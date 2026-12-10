@@ -1,9 +1,10 @@
-#!/usr/bin/env bash
-# Hook determinista pre-commit: barrera fisica infranqueable de calidad y seguridad.
-# v1.1: logica delegada a scripts Python puros (testeables y portables).
-set -e
+#!/bin/sh
+# HarnessAI · pre-commit
+# Delegador delgado: la lógica vive en harness/scripts/commit-guard.py (Python sin dependencias).
+# Usa /bin/sh y no "env bash": en Git for Windows, env se reemplaza por bash y Windows pierde
+# el vínculo con el proceso padre, que el arnés necesita para detectar si lo lanzó un agente.
+# Pide la confirmación del usuario en su terminal, revisa secretos, specs, tests y verify.
 
-# Deteccion robusta del interprete: venv del proyecto > py -3 (Windows) > python3 > python
 PY_BIN=""
 PY_ARGS=""
 if [ -n "${VIRTUAL_ENV:-}" ]; then
@@ -23,15 +24,8 @@ if [ -z "$PY_BIN" ] && command -v python >/dev/null 2>&1; then
     PY_BIN="python"
 fi
 if [ -z "$PY_BIN" ]; then
-    echo "❌ [Pre-Commit] ERROR: No hay interprete Python disponible (VIRTUAL_ENV, py -3, python3 o python)."
+    echo "❌ [pre-commit] No hay un intérprete de Python disponible (VIRTUAL_ENV, py -3, python3 o python)."
     exit 1
 fi
 
-echo "🔍 [Pre-Commit] Escaneando secretos (nombre + contenido anadido) en el staging..."
-"$PY_BIN" $PY_ARGS harness/scripts/secret-scan.py
-
-echo "🧪 [Pre-Commit] Ejecutando suite de verificacion universal (harness/scripts/verify.py)..."
-"$PY_BIN" $PY_ARGS harness/scripts/verify.py
-
-echo "✅ [Pre-Commit] Verificacion completada con exito. Procediendo con el commit."
-exit 0
+exec "$PY_BIN" $PY_ARGS harness/scripts/commit-guard.py pre-commit

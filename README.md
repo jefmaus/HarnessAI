@@ -1,46 +1,50 @@
-# Proyecto con Arnés de Desarrollo Determinista (SDD + TDD)
+# HarnessAI
 
-Este repositorio está preparado para construir software de alta fidelidad asistido por agentes de inteligencia artificial (LLMs), implementando **Spec Driven Development (SDD)** y **TDD estricto**, garantizando que el agente nunca sufra de deriva de contexto (*context drift*) ni genere regresiones silenciosas. Cuenta con soporte nativo para entornos concurrentes con múltiples desarrolladores (resolución de colisiones de specs en pre-push / CI y memoria técnica append-only sin conflictos vía `merge=union`).
+Un arnés para programar con IA en modo **pair programming**: el agente escribe el código, tú diriges y apruebas cada paso, y nada entra al historial de git sin tu confirmación. Funciona con cualquier agente que lea `AGENTS.md` (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity y otros).
 
-Todo el mecanismo de control, especificaciones, memoria técnica y scripts de automatización se encuentra **completamente aislado en la carpeta `harness/`**, dejando la raíz del proyecto limpia para el código fuente de tu aplicación (monolito, microservicios o monorepo con frontend).
+## Por qué
 
----
+Las reglas escritas en Markdown son sugerencias para un modelo; los scripts y los hooks de git no. HarnessAI pone el control donde la IA no puede saltárselo:
 
-> [!IMPORTANT]
-> **Al clonar este repositorio en una nueva máquina:**  
-> Git no sincroniza hooks locales por motivos de seguridad nativos. Si vas a trabajar en la terminal de forma manual (sin agente de IA), ejecuta una única vez:
-> ```bash
-> git config core.hooksPath harness/.githooks
-> ```
-> *(Nota: Si operas mediante un agente de IA, este verifica y activa la barrera de forma automática al iniciar sesión según `AGENTS.md`).*
+- **Los commits los confirmas tú en tu terminal.** El hook te pregunta y rechaza los commits que lanza un agente, aunque tenga una terminal donde podría responder o use `--no-verify`: lo reconoce por las variables de entorno que ponen los agentes y por sus procesos padre.
+- **Una tarea a la vez.** El agente se detiene después de cada tarea; un commit puede cerrar una sola.
+- **Lo mecánico lo hacen scripts.** Crear, activar, pausar y cerrar specs, verificar, buscar secretos y generar evidencia no queda a la interpretación del modelo.
+- **Poco contexto.** En cada sesión se cargan solo `AGENTS.md` y la spec activa, y los scripts devuelven salidas resumidas.
+- **Evidencia.** Cada historia cerrada guarda qué se pidió, qué cambió en el camino y qué se hizo, con los commits y tests que lo prueban.
 
-## 🚀 Inicio Rápido en 3 Pasos
+## Requisitos
 
-### 1. Inicializar el Proyecto
-Abre tu asistente de IA (Google Antigravity, Claude Code, Cursor, Windsurf, etc.) e indícale:
-```text
-Configura el arnés siguiendo harness/SETUP_HARNESS.md
-```
-El agente te formulará 5 preguntas rápidas para identificar la topología (si tienes 1 o varios microservicios/frontends), los comandos de verificación y activará los hooks de Git automáticamente.
+- Git 2.20 o superior.
+- Python 3.8 o superior, sin dependencias externas.
 
-### 2. Co-crear una Especificación
-Cuando quieras planificar una funcionalidad, dile al agente:
-```text
-Vamos a co-crear una nueva feature siguiendo harness/specs/TEMPLATE.md
-```
-El agente acordará contigo los contratos y criterios de aceptación; tras tu aprobación materializa la spec de forma determinista con `python harness/scripts/new-spec.py <slug>` (calcula el siguiente ID y evita duplicados o slugs inválidos).
+## Instalación en un proyecto
 
-### 3. Desarrollar con Foco Único
-1. Activa la spec con `python harness/scripts/activate-spec.py XXX-nombre` (garantiza una sola feature activa y enlaza `tasks.md`).
-2. El agente volcará las micro-tareas en `harness/specs/tasks.md` y ejecutará el ciclo **Rojo-Verde-Refactor**.
-3. Al terminar todas las tareas, ejecuta:
-   ```bash
-   python harness/scripts/finish-feature.py
-   ```
-   La feature se archivará automáticamente en `harness/specs/done/` y el buffer quedará listo para la siguiente entrega. Después commitea el archivado.
+1. Copia `harness/`, `AGENTS.md` y `.ignore` a la raíz de tu proyecto. Si ya tienes un `AGENTS.md`, une su contenido con este.
+2. Commitea esos archivos.
+3. Pídele a tu agente: *"Configura el arnés siguiendo harness/flujos/setup.md"*. Inspecciona el repo, te propone la configuración (incluida la estrategia de tests de cada módulo) y prueba cada comando antes de guardarlo.
+4. En tu terminal: `python harness/scripts/setup-agents.py`. Eliges tus agentes y se activan los hooks. Repite este paso cada vez que clones el repo: la configuración de hooks no viaja con `git clone`.
 
----
+## Cómo se trabaja
 
-## 📚 Documentación Completa del Arnés
-Para consultar la arquitectura detallada, los diagramas de flujo y las políticas de memoria técnica, consulta el manual en:
-👉 **[harness/README.md](harness/README.md)**
+1. **Refinan una historia** en el chat: objetivo, criterios, fuera de alcance y tareas. Con tu aprobación, el agente la guarda como spec y tú la commiteas.
+2. **La activas** en tu terminal con `python harness/scripts/activate-spec.py <nombre>`, que te muestra las tareas y te pide aprobarlas.
+3. **Una tarea a la vez:** el agente escribe el test y el código mínimo, corre la verificación, te muestra el resultado y espera. Tú revisas y haces el commit, que pide tu confirmación.
+4. **Cierras** con `python harness/scripts/finish-feature.py`: valida la spec, corre la verificación, genera el registro git y la archiva en `harness/specs/done/`.
+
+Para un typo o un bug evidente no hace falta spec: al commitear respondes `m` y queda marcado como cambio menor.
+
+El manual completo está en [harness/README.md](harness/README.md).
+
+## Windows
+
+Haz los commits y ejecuta `activate-spec.py` y `finish-feature.py` desde PowerShell, CMD o Windows Terminal, no desde la terminal integrada de un agente (el hook la rechaza porque el agente también puede escribir en ella). En Git Bash con la terminal mintty, Python no puede leer el teclado para la confirmación, salvo que uses `winpty` o tengas activada la pseudo-consola (ConPTY).
+
+## Novedades de la versión 2
+
+- Commits confirmados en la terminal, con trailers `Spec:`, `Cambio-Menor:` y `Tests-modificados:` para la trazabilidad.
+- Tareas dentro de la spec, aprobadas en la terminal al activar; una tarea por commit.
+- Registro git generado al cerrar; `done/` inmutable y fuera de las búsquedas.
+- Guardia de tests: cambiar o desactivar un test existente pide tu aprobación.
+- `status.py`, salida resumida de `verify.py` y `AGENTS.md` de menos de 100 líneas.
+- Adaptadores opcionales por agente y núcleo agnóstico.
+- Se eliminan los IDs numéricos, `rebase-spec.py` y la memoria JSONL, que estaban pensados para equipos.

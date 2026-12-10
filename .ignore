@@ -1,0 +1,3 @@
+# Archivo de exclusiones para herramientas de búsqueda (ripgrep y los agentes que lo usan).
+# Las specs cerradas son registro histórico: no deben aparecer en las búsquedas del día a día.
+harness/specs/done/
